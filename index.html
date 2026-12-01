@@ -9,6 +9,8 @@ html,body{margin:0;height:100%;background:var(--bg);color:var(--txt);font-family
 button{font:inherit;color:inherit;cursor:pointer;border:0;background:none;touch-action:manipulation}
 a{color:var(--cyan)}
 #gl{position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none;z-index:0}
+#mission-map{position:fixed;inset:0;width:100%;height:100%;pointer-events:none;z-index:0}
+#graphics-mode{position:fixed;left:8px;bottom:8px;z-index:2;pointer-events:none;background:#07101d;color:#b6cce2;padding:3px 7px;border-radius:4px;font:11px ui-monospace,monospace}
 #dim{position:fixed;inset:0;z-index:1;pointer-events:none;background:radial-gradient(ellipse at 50% 30%,rgba(2,6,18,.35),rgba(2,4,11,.82));transition:opacity .4s;opacity:1}
 #dim.off{opacity:0}
 #scan{position:fixed;inset:0;z-index:50;pointer-events:none;background:repeating-linear-gradient(0deg,rgba(255,255,255,.018) 0 1px,transparent 1px 3px);mix-blend-mode:overlay}
@@ -359,6 +361,8 @@ body.touring.t-side #v-swarm .side,body.touring #v-solar .side [data-act="openDe
 .qpath{margin:0 0 8px;gap:8px}
 </style></head><body>
 <canvas id="gl" aria-label="3D mission view"></canvas>
+<canvas id="mission-map" hidden aria-hidden="true"></canvas>
+<div id="graphics-mode" role="status" hidden></div>
 <div id="dim"></div>
 <section class="view active" id="v-console">
   <div class="topbar">
@@ -1477,10 +1481,103 @@ void main(){vec4 mv=modelViewMatrix*vec4(position,1.0);gl_PointSize=clamp(size*u
 const ptFS=`varying vec3 vC;varying float vA;void main(){float d=length(gl_PointCoord-0.5);if(d>0.5)discard;float a=smoothstep(0.5,0.05,d);float core=smoothstep(0.18,0.0,d);gl_FragColor=vec4(vC*a*1.4+vec3(core*0.9),a*vA);}`;
 function ptMat(){return new THREE.ShaderMaterial({uniforms:{uScale:{value:800}},vertexShader:ptVS,fragmentShader:ptFS,transparent:true,depthWrite:false,blending:THREE.AdditiveBlending});}
 
+// A schematic renderer shares the simulation, camera and hit testing with the 3D view.
+function missionMap(canvas){
+  const ctx=canvas.getContext('2d');
+  let width=1,height=1;
+  const point=new V3(),edge=new V3(),right=new V3();
+  function marker(position,color,radius,cam,worldRadius=0){
+    point.copy(position).project(cam);
+    if(point.z<-1||point.z>1||Math.abs(point.x)>1.15||Math.abs(point.y)>1.15)return;
+    if(worldRadius){
+      edge.copy(position).addScaledVector(right,worldRadius).project(cam);
+      radius=clamp(Math.abs(edge.x-point.x)*width/2,radius,height*0.65);
+    }
+    ctx.beginPath();
+    ctx.arc((point.x+1)*width/2,(1-point.y)*height/2,radius,0,Math.PI*2);
+    ctx.fillStyle=color;
+    ctx.fill();
+  }
+  return {
+    domElement:canvas,
+    setPixelRatio(){},
+    setSize(w,h){width=w;height=h;canvas.width=w;canvas.height=h;},
+    getSize(out){return out.set(width,height);},
+    render(currentScene,cam){
+      // Three.js normally refreshes these matrices while rendering.
+      cam.updateMatrixWorld();
+      if(!ctx)return;
+      ctx.fillStyle='#050c18';
+      ctx.fillRect(0,0,width,height);
+      right.setFromMatrixColumn(cam.matrixWorld,0);
+      if(currentScene===Deep.scene){
+        const deep=Deep.st();
+        for(const star of Deep.sys){
+          marker(star.pos,deep.col[star.id]?'#75ffad':'#abc4df',2,cam);
+        }
+        const probes=Deep.dots.geometry;
+        const positions=probes.attributes.position;
+        for(let i=0;i<probes.drawRange.count;i++){
+          marker(edge.fromBufferAttribute(positions,i),'#57ddff',3,cam);
+        }
+        if(Deep.crewDot.visible)marker(Deep.shipPos(),'#fff',4,cam);
+        return;
+      }
+      for(const planet of Object.values(W.planets))marker(planet.position,'#59799e',4,cam);
+      for(const {t,pos,fac} of Object.values(W.T)){
+        if(fac.visible)marker(pos,'#67ffad',9,cam,t.r*1.25);
+        marker(pos,t.id===S.design.primary?'#b99a64':'#71869f',5,cam,t.r);
+      }
+      if(View.cur==='pov'){
+        for(const rock of W.rocks)if(rock.ore>0)marker(rock.pos,'#8b7c70',1,cam,rock.size);
+      }
+      marker(W.depot.position,'#57ddff',4,cam);
+      for(const drone of W.drones){
+        if(drone.alive)marker(drone.p,GROUPS[drone.g].col,2,cam);
+      }
+      if(W.ship.visible)marker(W.ship.position,'#fff',4,cam);
+      if(S.waypoint)marker(W.wpMark.position,'#57ddff',5,cam);
+      if(S.rally)marker(W.rallyMark.position,'#ffc640',5,cam);
+    },
+  };
+}
+function initMissionRenderer(canvas){
+  const mapCanvas=$('#mission-map');
+  const status=$('#graphics-mode');
+  let webgl,map;
+  function useMap(message){
+    map=map||missionMap(mapCanvas);
+    W.renderer=renderer=map;
+    mapCanvas.hidden=false;
+    canvas.setAttribute('aria-label','Schematic mission view');
+    status.textContent=message;
+    status.hidden=false;
+    if(camera)W.resize();
+  }
+  canvas.addEventListener('webglcontextlost',event=>{
+    event.preventDefault();
+    useMap('3D graphics interrupted · Schematic view');
+  });
+  try{
+    webgl=new THREE.WebGLRenderer({canvas,antialias:true,powerPreference:'high-performance'});
+    W.renderer=renderer=webgl;
+  }catch(error){
+    console.warn('Operation Cosmoform switched to its schematic view.',error);
+    useMap('3D graphics unavailable · Schematic view');
+  }
+  canvas.addEventListener('webglcontextrestored',()=>{
+    if(!webgl)return;
+    W.renderer=renderer=webgl;
+    mapCanvas.hidden=true;
+    canvas.setAttribute('aria-label','3D mission view');
+    status.hidden=true;
+    status.textContent='';
+    W.resize();
+  });
+}
+
 W.init=function(){
-  const canvas=$('#gl');
-  renderer=new THREE.WebGLRenderer({canvas,antialias:true,powerPreference:'high-performance'});
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio||1,2));
+  initMissionRenderer($('#gl'));
   scene=new THREE.Scene();scene.background=new THREE.Color(0x01030a);scene.fog=null;
   camera=new THREE.PerspectiveCamera(55,1,0.05,5000);W.camera=camera;W.scene=scene;W.renderer=renderer;
   scene.add(new THREE.AmbientLight(0x3a4a66,0.55));
